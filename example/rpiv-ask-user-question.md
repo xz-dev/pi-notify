@@ -1,134 +1,75 @@
-# Example: rpiv-ask-user-question + pi-notify
+# Ask notifications with pi-notify
 
-This standalone recipe sends a notification when [`@juicesharp/rpiv-ask-user-question`](https://www.npmjs.com/package/@juicesharp/rpiv-ask-user-question) starts its model-visible `ask_user_question` tool.
+Use [`pi-audit-ask`](https://github.com/xz-dev/pi-audit-ask) to notify **after the final questions and answer controls are visible in the terminal**, not when the tool starts. Ask emits `ask-user-question-shown` once per call after the first answerable frame is written. The Ask card, review progress, and a partially visible questionnaire do not trigger it. If no question survives review, the call ends before display, or an RPC client does not confirm display, no display hook is emitted.
 
-Unlike the watchdog example, this uses a Pi **lifecycle event**, not the neutral semantic-hook bus:
-
-```text
-rpiv-ask-user-question
-        |
-        | tool starts: ask_user_question
-        v
-Pi tool_execution_start
-        |
-        | events["tool_execution_start:ask_user_question"]
-        v
-pi-notify
-        +-- terminal OSC / Windows toast
-        +-- detached Node helper POST to selected backend (ntfy or Bark)
-```
-
-pi-notify observes the tool start; it does not block, rewrite, or answer the questionnaire. Other tools do not match this binding. This recipe publishes only each question's `question` text; options and answers are never published.
-
-## Notification format
-
-```text
-Title: ❓ Pi Question · <hostname> · <absolute Pi cwd>
-Body:  <question text>
-       session id: <SESSION_ID>
-
-For multiple questions:
-       1. <first question>
-       2. <second question>
-Tags:  input-required,<hostname-tag>
-```
-
-Hostname resolution prefers `process.env.HOSTNAME`, then `os.hostname()` when the environment variable is undefined. The ntfy request contains two tags: semantic `input-required` and lowercase, comma-safe hostname. Bark uses same title/body with `group: pi-notify`.
-
-OSC and ntfy receive the same cleaned logical title/body strings. Kitty and ntfy preserve the LF before `session id:` in transport; Windows toast, iTerm2 OSC 9, and OSC 777 display multiline text best-effort.
-
-## Install
+## Install and configure
 
 ```bash
 pi install git:github.com/xz-dev/pi-notify
-pi install npm:@juicesharp/rpiv-ask-user-question
+pi install git:github.com/xz-dev/pi-audit-ask
 ```
 
-Restart Pi after installation or use Pi's supported reload flow.
+If you already use the upstream Ask plugin, disable it before enabling `pi-audit-ask` so that only one extension registers `ask_user_question`.
 
-## Configuration
+1. Back up your `pi-notify.json` in `$PI_CODING_AGENT_DIR` (normally `~/.pi/agent/`). Check any trusted project `.pi/pi-notify.json` as well.
+2. Merge the binding from [`example/pi-notify.json`](./pi-notify.json) into `hooks`. Remove `events["tool_execution_start:ask_user_question"]` and any notification routes from the legacy prompt or blocked bridge. Keep your other bindings and destinations. Don't enable both triggers.
+3. Start a fresh Pi session. The sample sends one terminal OSC notification and needs no network backend. Do not add `bel`: Ask already rings after display.
 
-The inline `js:` below reads retained causal event `event.args.questions[].question`, formats one question directly or multiple questions as numbered lines, then sends body to OSC and detached backend helper. It passes `notification.sessionId`, cwd, and hostname explicitly to child; options and answers never leave Pi. Use ntfy or Bark helper, or invoke both through separate actions in a trusted project config.
+The sample formats `notification.values.QUESTION_1` through `QUESTION_4` in order. One question is shown as text; multiple questions are numbered. These fields contain the final question text and user-facing context from review, not the original draft, options, previews, answers, or private review reasons.
 
-Write the following nested config to `$PI_CODING_AGENT_DIR/pi-notify.json` (normally `~/.pi/agent/pi-notify.json`). If the file already contains `hooks`, merge this `events` object instead of replacing unrelated bindings.
+## Optional: deliver through ntfy or Bark
 
-Install one or both companion helpers and keep each owner-only. Configure backend credentials in user-owned environment; never commit populated values:
+Keep your chosen destinations and migrate body formatting from `event.args` to the display-hook values. Install the [ntfy helper](./pi-notify-ntfy.md) or [Bark helper](./pi-notify-bark.md) as described in its guide. Keep the helper and any credential-bearing config owner-only. Set backend settings in your own environment, and never commit populated endpoints or credentials.
 
-```bash
-agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-mkdir -p "$agent_dir"
-install -m 700 example/pi-notify-ntfy.mjs "$agent_dir/pi-notify-ntfy.mjs"
-install -m 700 example/pi-notify-bark.mjs "$agent_dir/pi-notify-bark.mjs"
+For each remote destination, copy the sample's `js:` action into a separate action. Keep its `questions` and `body` declarations. Replace the final OSC call (including its `if (body)`) with the following JavaScript, encoded as part of the `js:` string in JSON. Use `pi-notify-bark.mjs` instead of `pi-notify-ntfy.mjs` for Bark. Keep the original action if you also want OSC.
+
+```js
+if (body) {
+  const path = process.getBuiltinModule('node:path');
+  const agentDir = process.env.PI_CODING_AGENT_DIR ??
+    path.join(process.getBuiltinModule('node:os').homedir(), '.pi', 'agent');
+  const helper = path.join(agentDir, 'pi-notify-ntfy.mjs');
+  const child = process.getBuiltinModule('node:child_process').spawn('node', [helper, 'question'], {
+    detached: true,
+    stdio: ['pipe', 'ignore', 'ignore'],
+    env: {
+      ...process.env,
+      PI_NOTIFY_HOSTNAME: notification.hostname ?? '',
+      PI_NOTIFY_CWD: notification.cwd,
+      PI_NOTIFY_SESSION_ID: notification.sessionId,
+    },
+  });
+  child.on('error', () => {});
+  child.stdin.on('error', () => {});
+  child.stdin.end(body);
+  child.unref();
+}
 ```
 
-The example action resolves `$PI_CODING_AGENT_DIR` (or `~/.pi/agent`) at runtime and starts helper through `node` resolved from `PATH`; it does not hardcode executable path. Each child receives question body through own stdin pipe, so no temporary file or shared mutable state exists and overlapping notifications stay isolated. For Bark, replace helper filename and set `BARK_URL` + `BARK_DEVICE_KEY`; for both, add second `cmd:` action. Treat backend values like credentials.
+Each helper reads the body from its own stdin and adds session metadata. The question never goes into a shell command. Keep full-privilege `js:` actions in your own configuration or in projects you trust. Terminal clients may display multiline OSC messages differently.
+
+## Legacy upstream Ask: notify at tool start
+
+[`@juicesharp/rpiv-ask-user-question`](https://www.npmjs.com/package/@juicesharp/rpiv-ask-user-question) can use the lifecycle event if it does not emit the display hook:
 
 ```json
 {
   "events": {
     "tool_execution_start:ask_user_question": {
       "delayMs": 0,
-      "actions": [
-        "bel",
-        "js:const questions=event?.args?.questions?.map((item)=>item?.question).filter((question)=>typeof question==='string'&&question.length>0)??[];const body=questions.length===1?questions[0]:questions.map((question,index)=>`${index+1}. ${question}`).join('\\n');if(body){const path=process.getBuiltinModule('node:path');const agentDir=process.env.PI_CODING_AGENT_DIR??path.join(process.getBuiltinModule('node:os').homedir(),'.pi','agent');const helper=path.join(agentDir,'pi-notify-ntfy.mjs');const child=process.getBuiltinModule('node:child_process').spawn('node',[helper,'question'],{detached:true,stdio:['pipe','ignore','ignore'],env:{...process.env,PI_NOTIFY_HOSTNAME:notification.hostname??'',PI_NOTIFY_CWD:notification.cwd,PI_NOTIFY_SESSION_ID:notification.sessionId}});child.on('error',()=>{});child.stdin.on('error',()=>{});child.stdin.end(body);child.unref();notification.osc(`❓ Pi Question · ${notification.hostname} · ${notification.cwd}`,body)}"
-      ]
+      "actions": ["osc:Pi Question|Question needs your input"]
     }
   }
 }
 ```
 
-## What gets published
+This is a separate opt-in. It alerts when the tool starts, not when the question is visible. Do not use it alongside the `pi-audit-ask` display binding.
 
-The action reads only `event.args.questions[].question`:
+## Verify without sending a live notification
 
-- One question: question text directly.
-- Multiple questions: numbered lines (`1.`, `2.`, `3.`).
-- Options, descriptions, headers, previews, and answers are not read.
-- `notification.sessionId`, `notification.cwd`, and `notification.hostname` are passed explicitly to the detached helper, so session ID remains available outside the Pi process.
+1. Parse the merged file with `python3 -m json.tool "$agent_dir/pi-notify.json" >/dev/null`, with `agent_dir` set to your Pi agent directory. For the behavior checks, use a fresh isolated Pi session with a temporary config. In that copy, replace the call to `notification.osc` with a local recorder that captures the title and body.
+2. Run Ask with a review that retains a question. Verify no alert while review is pending or the question cannot be answered. Verify one OSC attempt when the final question is visible and no repeat on resize or reopen.
+3. If all questions are dropped or the call ends before display, verify no alert. Compare the notification body with the final question and check that discarded drafts and options are absent.
+4. When testing remote helpers, use a temporary config with a loopback receiver or stub. Check that each selected helper gets the same final question body without contacting a real service.
 
-## Safety details
-
-- This is full-privilege `js:` configuration. Keep a global config owner-only (`chmod 600`) and allow project config only in trusted projects.
-- `cleanHeader` makes status title, hostname, cwd, and session ID single-line by normalizing CR, LF, U+2028, and U+2029 and stripping C0/C1 controls.
-- The cwd inserted into the ask-user message is passed through `cleanHeader`, so a newline-bearing path cannot create extra body lines.
-- `cleanBody` preserves LF for real multiline message content and strips other C0/C1 controls.
-- The detached helper reads question text from its private stdin pipe, then uses `fetch` with a 15-second bound; no temporary file, shared path, environment-sized body, or host-shell string is involved.
-- OSC and ntfy launch paths are independent and non-blocking.
-- The hostname tag permits only lowercase ASCII letters/digits, `.`, `_`, and `-`; unsafe runs become `-`, with `unknown-host` as fallback.
-
-## Multiline compatibility
-
-The recipe submits the same cleaned strings to OSC and ntfy, but final rendered layout depends on the client:
-
-- ntfy preserves the body LF sent in the JSON request.
-- Kitty OSC 99 uses UTF-8 Base64 (`e=1`) and preserves LF on the wire.
-- Windows toast, iTerm2 OSC 9, and generic OSC 777 receive LF best-effort and may fold or rewrap it.
-
-Kitty protocol reference: <https://sw.kovidgoyal.net/kitty/desktop-notifications/>
-
-## Verify without network access
-
-1. Parse the config:
-
-   ```bash
-   python3 -m json.tool ~/.pi/agent/pi-notify.json >/dev/null
-   ```
-
-2. Point the copied ntfy or Bark helper at a local loopback HTTP test endpoint (`127.0.0.1`), or replace its `fetch` call in a temporary copy; verify request body without contacting a public service.
-3. Start a fresh isolated Pi runtime in a known cwd/session and cause the model to call `ask_user_question`.
-4. Assert exactly one OSC attempt and one helper attempt when the tool starts. Answering or dismissing the question must not create another notification from this binding.
-5. Check the title order is `❓ Pi Question · hostname · cwd`.
-6. Check one-question body is exactly the question followed by `session id: ...`.
-7. Check multiple-question body uses one numbered question per line, followed by non-empty `session id: ...`.
-8. Check ntfy tags are exactly `input-required,<normalized-hostname>`.
-9. Start another tool and verify this binding remains silent.
-10. Inspect the recorded body and ensure no option labels, descriptions, headers, or previews are present.
-11. Test hostile CR/LF/U+2028/U+2029 in cwd/session/hostname and verify title/session metadata stay single-line.
-
-## Related
-
-- [pi-notify README](../README.md)
-- [Continue-watchdog semantic-hook example](./pi-continue-watchdog.md)
-- [ntfy backend helper](./pi-notify-ntfy.md)
-- [Bark backend helper](./pi-notify-bark.md)
-- [ntfy tags documentation](https://docs.ntfy.sh/publish/#tags-emojis)
+See the [pi-notify README](../README.md) for the general configuration and action reference.

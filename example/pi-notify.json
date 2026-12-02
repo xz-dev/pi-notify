@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "ask-user-question-shown": {
+      "delayMs": 0,
+      "actions": [
+        "js:const questions = [1, 2, 3, 4].map(i => notification.values[`QUESTION_${i}`]).filter(s => typeof s === 'string' && s.length > 0); const body = questions.length === 1 ? questions[0] : questions.map((s, i) => `${i + 1}. ${s}`).join('\\n'); if (body) notification.osc('Pi Question', body)"
+      ]
+    }
+  }
+}
