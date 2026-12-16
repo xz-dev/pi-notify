@@ -9,7 +9,7 @@
     "skills",
     "example",
     "README.md",
-    "LICENSE"
+    "LICENSE", "LICENSE-MIT"
   ],
   "scripts": {
     "test": "node --import tsx --test test/*.test.ts",
@@ -47,7 +47,7 @@
     "osc",
     "terminal"
   ],
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xz-dev/pi-notify.git"

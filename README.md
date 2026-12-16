@@ -353,4 +353,4 @@ Tests use Node's built-in `node:test` runner through `tsx`, including a packed-a
 
 ## License
 
-MIT © xz-dev. See [LICENSE](LICENSE).
+Licensed under [AGPL-3.0-only](LICENSE). Code contributed before 1009943 was released under the MIT License (see [LICENSE-MIT](LICENSE-MIT)); those notices are retained. © xz-dev.
