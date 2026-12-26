@@ -30,7 +30,7 @@ export class NotificationDiagnostics {
       let snapshot: string | undefined;
       let offset = 0;
       let cachedWidth = 0;
-      let lines: string[] = [];
+      let lines: readonly string[] = [];
       const pageSize = () => Math.max(1, tui.terminal.rows - 5);
       return {
         invalidate() { cachedWidth = 0; },
