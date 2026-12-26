@@ -1,5 +1,6 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 
 import type { ActionExecutionObserver, NotificationEnvironment } from "./types.js";
 
@@ -72,6 +73,21 @@ function buildEnvironment(
 
 const MAX_CAPTURED_OUTPUT_BYTES = 4 * 1024;
 
+function diagnosticText(bytes: Buffer, truncated: boolean): string {
+  const decoder = new StringDecoder("utf8");
+  const text = decoder.write(bytes) + (truncated ? "" : decoder.end());
+  const output = stripVTControlCharacters(text)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+    .trimEnd();
+  return truncated ? `${output}${output ? "\n" : ""}…[truncated]` : output;
+}
+
+export function boundedText(text: string): string {
+  const bytes = Buffer.from(text.slice(0, MAX_CAPTURED_OUTPUT_BYTES + 1));
+  return diagnosticText(bytes.subarray(0, MAX_CAPTURED_OUTPUT_BYTES), bytes.length > MAX_CAPTURED_OUTPUT_BYTES);
+}
+
 function captureOutput(stream: CapturedStreamLike | null | undefined): () => string {
   const chunks: Buffer<ArrayBufferLike>[] = [];
   let capturedBytes = 0;
@@ -89,15 +105,25 @@ function captureOutput(stream: CapturedStreamLike | null | undefined): () => str
     if (captured.length < bytes.length) truncated = true;
   });
   stream?.unref?.();
-  return () => {
-    const decoder = new StringDecoder("utf8");
-    const bytes = Buffer.concat(chunks);
-    const output = `${decoder.write(bytes)}${truncated ? "" : decoder.end()}`
-      .replace(/\r\n?/g, "\n")
-      .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
-      .trimEnd();
-    return `${output}${truncated ? `${output ? "\n" : ""}…[truncated]` : ""}`;
-  };
+  return () => diagnosticText(Buffer.concat(chunks), truncated);
+}
+
+class CommandExitError extends Error {
+  constructor(
+    noun: string,
+    readonly code: number | null,
+    readonly signal: string | null,
+    readonly stdout: string,
+    readonly stderr: string,
+  ) {
+    super(`Notification ${noun} exited with ${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`}`);
+  }
+}
+
+export function failureDetail(error: unknown): string {
+  if (!(error instanceof CommandExitError)) return boundedText(error instanceof Error ? error.message : String(error));
+  return [error.message, error.stderr && `stderr:\n${error.stderr}`, error.stdout && `stdout:\n${error.stdout}`]
+    .filter(Boolean).join("\n");
 }
 
 function observeChild(child: ChildProcessLike, noun: string, observer: ActionExecutionObserver): void {
@@ -106,14 +132,7 @@ function observeChild(child: ChildProcessLike, noun: string, observer: ActionExe
   child.once("error", (error) => observer.reportFailure(error));
   child.once("close", (code, signal) => {
     if (code === 0 && signal === null) return;
-    const outcome = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
-    const capturedStdout = stdout();
-    const capturedStderr = stderr();
-    const output = [
-      capturedStdout ? `stdout:\n${capturedStdout}` : "stdout: <empty>",
-      capturedStderr ? `stderr:\n${capturedStderr}` : "stderr: <empty>",
-    ].join("\n");
-    observer.reportFailure(new Error(`Notification ${noun} exited with ${outcome}\n${output}`));
+    observer.reportFailure(new CommandExitError(noun, code, signal, stdout(), stderr()));
   });
 }
 

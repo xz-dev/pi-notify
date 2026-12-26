@@ -36,6 +36,7 @@ test("routes settled and ask-user events while ignoring other tools", async () =
     warn: () => undefined,
   };
   const pi = {
+    registerCommand() {},
     on: (event: string, handler: (event: any, ctx: any) => void | Promise<void>) => handlers.set(event, handler),
     events: {
       on: () => () => undefined,

@@ -53,6 +53,7 @@ function createPiHarness() {
   const bus = new Map<string, Set<(data: unknown) => void>>();
   const tools: any[] = [];
   const pi = {
+    registerCommand() {},
     on: (event: string, handler: (event: any, ctx: any) => void | Promise<void>) => {
       handlers.set(event, handler);
     },
@@ -555,7 +556,7 @@ test("notification.bel backend failure aggregates once, remains catchable, and l
   assert.deepEqual(commands, ["after-bel-fail"]);
   assert.match(String((globalThis as { __belCaught?: string }).__belCaught), /bel-backend-down/);
   const diagnostic = warnings.filter((entry) =>
-    /pi-notify · hook:user-ready · bel action failed: bel-backend-down/.test(entry),
+    /pi-notify · hook:user-ready · js #1 action failed: bel-backend-down/.test(entry),
   );
   assert.equal(diagnostic.length, 1);
   assert.equal(warnings.filter((entry) => entry.includes("bel-backend-down")).length, 1);
@@ -598,7 +599,7 @@ test("notification.osc backend failure aggregates once, still throws into js, la
   assert.deepEqual(commands, ["after-osc-fail"]);
   assert.match(String((globalThis as { __oscCaught?: string }).__oscCaught), /osc-backend-down/);
   const diagnostic = warnings.filter((entry) =>
-    /pi-notify · hook:user-ready · osc action failed: osc-backend-down/.test(entry),
+    /pi-notify · hook:user-ready · js #1 action failed: osc-backend-down/.test(entry),
   );
   assert.equal(diagnostic.length, 1);
   assert.equal(warnings.filter((entry) => entry.includes("osc-backend-down")).length, 1);

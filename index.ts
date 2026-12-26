@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { runActions, type ActionRuntime, type JsActionScope } from "./src/actions.js";
 import { createBelLauncher } from "./src/bel.js";
 import { createCommandLauncher, createShellLauncher } from "./src/command.js";
-import { getHookBinding, loadConfig } from "./src/config.js";
+import { NotificationDiagnostics } from "./src/diagnostics.js";
+import { bindingOrigin, getHookBinding, loadConfig } from "./src/config.js";
 import { createOscLauncher } from "./src/osc.js";
 import { resolvePowerShell } from "./src/powershell.js";
 import {
@@ -180,6 +181,7 @@ interface AttachmentState {
 export default function registerExtension(pi: ExtensionAPI, runtime: NotificationRuntime = createRuntime()): void {
   const scheduler = runtime.scheduler ?? defaultScheduler();
   const actionRuntime = toActionRuntime(runtime);
+  const diagnostics = new NotificationDiagnostics(runtime.warn);
   const state: AttachmentState = {
     generation: 0,
     pending: new Set(),
@@ -188,6 +190,14 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
   };
 
   const isCurrent = (generation: number) => !state.cleaned && state.generation === generation;
+
+  pi.registerCommand("notify-errors", {
+    description: "Inspect the last 20 notification failures in this TUI session",
+    handler: (_args, ctx) => {
+      const generation = state.generation;
+      return diagnostics.show(ctx, () => isCurrent(generation));
+    },
+  });
 
   function cancelPending(): void {
     for (const work of state.pending) {
@@ -214,9 +224,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
   }
 
   function scheduleBinding(options: {
-    delayMs: number;
-    condition?: string;
-    actions: NotificationAction[];
+    binding: NotificationBinding;
     key: string;
     defaultOsc?: { title: string; body: string };
     /** Causal event retained from receipt time. */
@@ -227,7 +235,9 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
   }): void {
     if (state.cleaned) return;
     const generation = state.generation;
-    const actions = options.actions.slice();
+    const { delayMs, if: condition } = options.binding;
+    const origin = bindingOrigin(options.binding);
+    const actions = options.binding.actions.slice();
     const causalEvent = copyJson(options.causalEvent);
     const defaultOsc = options.defaultOsc ? { ...options.defaultOsc } : undefined;
     const key = options.key;
@@ -241,7 +251,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
         await runActions({
           key,
           actions,
-          condition: options.condition,
+          condition,
           pi,
           ctx: liveCtx,
           event: causalEvent,
@@ -250,18 +260,9 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
           throwOnFailure: false,
           defaultOsc,
           isCurrent: () => isCurrent(generation),
-          onActionFailure: (label, error) => {
+          onActionFailure: (label, error, index) => {
             if (!isCurrent(generation)) return;
-            const message = error instanceof Error ? error.message : String(error);
-            const diagnostic = `pi-notify · ${key.startsWith("hook:") ? key : `event:${key}`} · ${label} action failed: ${message}`;
-            runtime.warn(diagnostic);
-            if (!liveCtx.hasUI) return;
-            try {
-              liveCtx.ui.notify(diagnostic, "error");
-            } catch (notifyError) {
-              const notifyMessage = notifyError instanceof Error ? notifyError.message : String(notifyError);
-              runtime.warn(`Cannot show notification action failure: ${notifyMessage}`);
-            }
+            diagnostics.report(liveCtx, key, origin.file, `${label} #${origin.positions[index]}`, error);
           },
         });
       } catch (error) {
@@ -271,7 +272,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
       }
     };
 
-    if (options.delayMs === 0) {
+    if (delayMs === 0) {
       // Same conceptual flow without an unnecessary timer: schedule as a microtask-like async turn.
       const handle: TimerHandle = {
         unref() {
@@ -294,7 +295,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
     work.handle = scheduler.setTimeout(() => {
       state.pending.delete(work);
       void run();
-    }, options.delayMs);
+    }, delayMs);
     try {
       work.handle.unref?.();
     } catch {
@@ -322,9 +323,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
       if (!bindingHasActions(binding)) return;
 
       scheduleBinding({
-        delayMs: binding.delayMs,
-        condition: binding.if,
-        actions: binding.actions,
+        binding,
         key,
         defaultOsc: LIFECYCLE_DEFAULT_OSC[key],
         causalEvent: event,
@@ -358,9 +357,7 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
 
       const values = copyProducerValues(envelope.values);
       scheduleBinding({
-        delayMs: binding.delayMs,
-        condition: binding.if,
-        actions: binding.actions,
+        binding,
         key: `hook:${envelope.name}`,
         causalEvent: {
           version: 1,
@@ -441,8 +438,9 @@ export default function registerExtension(pi: ExtensionAPI, runtime: Notificatio
     }
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     cleanup();
+    diagnostics.clear(ctx);
   });
 
   pi.on("agent_settled", (event, ctx) => handleLifecycle("agent_settled", event, ctx));

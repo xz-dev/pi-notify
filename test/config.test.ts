@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { loadConfig } from "../src/config.js";
+import { bindingOrigin, loadConfig } from "../src/config.js";
 
 async function fixture(): Promise<{ agentDir: string; cwd: string }> {
   const root = await import("node:fs/promises").then(({ mkdtemp }) => mkdtemp(join(tmpdir(), "pi-notify-")));
@@ -59,6 +59,7 @@ test("untrusted projects cannot contribute bindings", async () => {
 
   const config = await loadConfig({ agentDir, cwd, projectTrusted: false, warn: () => undefined });
 
+  assert.deepEqual(bindingOrigin(config.events.agent_settled!), { file: join(agentDir, "pi-notify.json"), positions: [1] });
   assert.deepEqual(config.events.agent_settled, { delayMs: 0, actions: ["osc"] });
 });
 
@@ -146,6 +147,10 @@ test("explicit empty actions disables; all-rejected project binding preserves gl
     warn: (message) => warnings.push(message),
   });
 
+  const project = join(cwd, ".pi", "pi-notify.json");
+  assert.deepEqual(bindingOrigin(config.events.agent_settled!), { file: project, positions: [] });
+  assert.deepEqual(bindingOrigin(config.hooks["user-ready"]!), { file: join(agentDir, "pi-notify.json"), positions: [1] });
+  assert.deepEqual(bindingOrigin(config.hooks.mixed!), { file: project, positions: [2] });
   assert.deepEqual(config.events.agent_settled, { delayMs: 0, actions: [] });
   assert.deepEqual(config.hooks["user-ready"], { delayMs: 0, actions: ["cmd:global-ready"] });
   assert.deepEqual(config.hooks.mixed, { delayMs: 0, actions: ["cmd:keep"] });

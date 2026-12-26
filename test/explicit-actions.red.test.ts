@@ -71,6 +71,7 @@ test("agent_notify registers once with title/content and structured shell argv",
     warn: () => undefined,
   };
   const pi = {
+    registerCommand() {},
     on: (event: string, handler: (event: any, ctx: any) => void | Promise<void>) => handlers.set(event, handler),
     registerTool: (tool: { name: string; parameters: any; execute: Function }) => registeredTools.push(tool),
     events: {

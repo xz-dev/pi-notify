@@ -61,7 +61,7 @@ export interface RunActionsOptions {
   /** Binding `if` expression; a falsy result or a throw skips every action. */
   condition?: string;
   /** Reports each configured action failure to the originating consumer context. */
-  onActionFailure?: (label: string, error: unknown) => void;
+  onActionFailure?: (label: string, error: unknown, index: number) => void;
 }
 
 function defaultRunJs(code: string, scope: JsActionScope): Promise<void> {
@@ -135,7 +135,7 @@ function buildJsNotification(
   notification: NotificationContext,
   runtime: ActionRuntime,
   failures: string[],
-  createObserver: (label: string) => ActionExecutionObserver,
+  observer: ActionExecutionObserver,
   isCurrent?: () => boolean,
 ): JsNotificationContext {
   const values = Object.freeze({ ...(notification.values ?? {}) });
@@ -144,7 +144,6 @@ function buildJsNotification(
     operation: (observer: ActionExecutionObserver) => void,
   ): void => {
     if (isCurrent && !isCurrent()) return;
-    const observer = createObserver(label);
     try {
       operation(observer);
     } catch (error) {
@@ -177,23 +176,18 @@ export async function runActions(options: RunActionsOptions): Promise<void> {
   const environment = createNotificationEnvironment(notification);
   const failures: string[] = [];
   const runJs = runtime.runJs ?? defaultRunJs;
-  const reportFailure = (label: string, error: unknown): void => {
-    if (isCurrent && !isCurrent()) return;
-    options.onActionFailure?.(label, error);
-  };
-  const createObserver = (label: string): ActionExecutionObserver => {
+  const createObserver = (label: string, index?: number): ActionExecutionObserver => {
     let reported = false;
     return {
       isCurrent: () => !isCurrent || isCurrent(),
       reportFailure(error): void {
         if (reported || (isCurrent && !isCurrent())) return;
         reported = true;
-        reportFailure(label, error);
+        if (index === undefined) runtime.warn(`Notification condition helper failed (${options.key}): ${String(error)}`);
+        else options.onActionFailure?.(label, error, index);
       },
     };
   };
-  const jsNotification = buildJsNotification(notification, runtime, failures, createObserver, isCurrent);
-
   if (options.condition !== undefined) {
     let pass: unknown;
     try {
@@ -201,7 +195,7 @@ export async function runActions(options: RunActionsOptions): Promise<void> {
         pi: options.pi,
         ctx: options.ctx,
         event: options.event,
-        notification: jsNotification,
+        notification: buildJsNotification(notification, runtime, failures, createObserver("if"), isCurrent),
       });
     } catch (error) {
       if (isCurrent && !isCurrent()) return;
@@ -212,10 +206,10 @@ export async function runActions(options: RunActionsOptions): Promise<void> {
     if (!pass || (isCurrent && !isCurrent())) return;
   }
 
-  for (const action of actions) {
+  for (const [index, action] of actions.entries()) {
     if (isCurrent && !isCurrent()) return;
     const label = actionLabel(action);
-    const observer = createObserver(label);
+    const observer = createObserver(label, index);
     try {
       if (isShellTupleAction(action)) {
         const { interpreter, args } = parseShellTuple(action);
@@ -245,7 +239,7 @@ export async function runActions(options: RunActionsOptions): Promise<void> {
           pi: options.pi,
           ctx: options.ctx,
           event: options.event,
-          notification: jsNotification,
+          notification: buildJsNotification(notification, runtime, failures, observer, isCurrent),
         });
         if (isCurrent && !isCurrent()) return;
         continue;
@@ -260,7 +254,7 @@ export async function runActions(options: RunActionsOptions): Promise<void> {
       const alreadyRecordedByHelper =
         label === "js" && (failures.includes(`bel: ${message}`) || failures.includes(`osc: ${message}`));
       if (!alreadyRecordedByHelper && !failures.includes(failure)) failures.push(failure);
-      if (!alreadyRecordedByHelper) observer.reportFailure(error);
+      observer.reportFailure(error);
       if (!throwOnFailure && !options.onActionFailure && !alreadyRecordedByHelper) {
         // CommandLaunchError already warned at the launcher. Terminal actions report through the aggregate below.
         if (!(error instanceof CommandLaunchError) && label !== "bel" && label !== "osc") {

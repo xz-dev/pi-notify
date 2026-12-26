@@ -99,6 +99,13 @@ function formatActionForDiagnostic(action: unknown): string {
   }
 }
 
+// Keep provenance out of the user-facing configuration. Overrides select entire bindings.
+const origins = new WeakMap<NotificationBinding, { file: string; positions: number[] }>();
+
+export function bindingOrigin(binding: NotificationBinding) {
+  return origins.get(binding)!;
+}
+
 /**
  * Parse an actions array.
  * - `[]` is a valid explicit disable list.
@@ -110,15 +117,16 @@ function parseActions(
   pathLabel: string,
   bindingLabel: string,
   options: { rejectBareOsc: boolean; warn: (message: string) => void },
-): NotificationAction[] | undefined {
+): { actions: NotificationAction[]; positions: number[] } | undefined {
   if (!Array.isArray(value)) {
     options.warn(`Ignoring ${bindingLabel} in ${pathLabel}: actions must be an array`);
     return undefined;
   }
 
   const actions: NotificationAction[] = [];
+  const positions: number[] = [];
   let rejected = 0;
-  for (const action of value) {
+  for (const [index, action] of value.entries()) {
     if (options.rejectBareOsc && action === "osc") {
       options.warn(
         `Ignoring bare osc action for hook binding ${bindingLabel} in ${pathLabel}: hook bindings require osc:<title>|<body> or notification.osc in js`,
@@ -126,8 +134,10 @@ function parseActions(
       rejected += 1;
       continue;
     }
-    if (isAction(action)) actions.push(action);
-    else {
+    if (isAction(action)) {
+      actions.push(action);
+      positions.push(index + 1);
+    } else {
       rejected += 1;
       options.warn(
         `Ignoring invalid action ${JSON.stringify(formatActionForDiagnostic(action))} for ${bindingLabel} in ${pathLabel}`,
@@ -136,7 +146,7 @@ function parseActions(
   }
 
   // Explicit empty actions is a valid whole-unit disable.
-  if (value.length === 0) return actions;
+  if (value.length === 0) return { actions, positions };
 
   // Nonempty but all-rejected means the higher-precedence binding is invalid.
   if (actions.length === 0 && rejected > 0) {
@@ -146,7 +156,7 @@ function parseActions(
     return undefined;
   }
 
-  return actions;
+  return { actions, positions };
 }
 
 function parseBinding(
@@ -206,10 +216,12 @@ function parseBinding(
     condition = ifProp.value;
   }
 
-  const actions = parseActions(actionsProp.value, pathLabel, bindingLabel, options);
-  if (actions === undefined) return undefined;
-
-  return condition === undefined ? { delayMs, actions } : { delayMs, if: condition, actions };
+  const parsed = parseActions(actionsProp.value, pathLabel, bindingLabel, options);
+  if (!parsed) return undefined;
+  const binding: NotificationBinding = { delayMs, actions: parsed.actions };
+  if (condition !== undefined) binding.if = condition;
+  origins.set(binding, { file: pathLabel, positions: parsed.positions });
+  return binding;
 }
 
 interface ParsedFile {

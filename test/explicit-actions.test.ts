@@ -37,6 +37,7 @@ function createPiHarness() {
   const bus = new Map<string, Set<(data: unknown) => void>>();
   const tools: any[] = [];
   const pi = {
+    registerCommand() {},
     on: (event: string, handler: (event: any, ctx: any) => void | Promise<void>) => {
       handlers.set(event, handler);
     },

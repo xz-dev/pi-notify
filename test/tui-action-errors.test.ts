@@ -28,9 +28,11 @@ function createHarness() {
   const handlers = new Map<string, (event: any, ctx: any) => void | Promise<void>>();
   const bus = new Map<string, Set<(data: unknown) => void>>();
   const tools: any[] = [];
+  const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
   let historyWrites = 0;
   const pi = {
     on: (event: string, handler: (event: any, ctx: any) => void | Promise<void>) => handlers.set(event, handler),
+    registerCommand: (name: string, command: any) => commands.set(name, command.handler),
     registerTool: (tool: any) => tools.push(tool),
     appendEntry: () => {
       historyWrites += 1;
@@ -53,15 +55,31 @@ function createHarness() {
       },
     },
   };
-  return { handlers, tools, pi: pi as any, historyWrites: () => historyWrites };
+  function open(ctx: ReturnType<typeof makeCtx>, rows = 200) {
+    let view!: { render(width: number): string[]; handleInput(data: string): void };
+    let closed = false;
+    const custom = (factory: Function) => new Promise<void>((resolve) => {
+      const keys = { matches: (data: string, key: string) => key === `tui.select.${data}` };
+      view = factory({ terminal: { rows }, requestRender() {} }, {}, keys, () => { closed = true; resolve(); });
+    });
+    const result = commands.get("notify-errors")!("", { ...ctx, ui: { ...ctx.ui, custom } });
+    return {
+      text: () => view.render(140).join("\n"),
+      key: (data: string) => view.handleInput(data),
+      close: () => { view.handleInput("cancel"); assert.ok(closed); return result; },
+    };
+  }
+  return { handlers, tools, open, pi: pi as any, historyWrites: () => historyWrites };
 }
 
-function makeCtx(cwd: string, toasts: Toast[], notify?: (message: string, type?: Toast["type"]) => void) {
+function makeCtx(cwd: string, toasts: Toast[], mode = "rpc") {
+  const statuses: (string | undefined)[] = [];
   return {
-    cwd,
-    hasUI: true,
+    cwd, mode, statuses,
+    hasUI: mode === "rpc" || mode === "tui",
     ui: {
-      notify: notify ?? ((message: string, type?: Toast["type"]) => toasts.push({ message, type })),
+      setStatus: (_key: string, text?: string) => { statuses.push(text); },
+      notify: (message: string, type?: Toast["type"]) => toasts.push({ message, type }),
     },
     isProjectTrusted: () => true,
     sessionManager: {
@@ -102,6 +120,71 @@ async function flush(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
+test("trusted hook identifies the fourth entry even after filtering and reversed completion", async () => {
+  const { agentDir, cwd } = await fixture({ hooks: { "user-ready": { actions: ["cmd:global"] } } });
+  const path = join(cwd, ".pi", "pi-notify.json");
+  await writeFile(path, JSON.stringify({
+    hooks: { "user-ready": { actions: ["cmd:private", "invalid", "bel", "cmd:private"] } },
+  }));
+  const { handlers, pi } = createHarness();
+  const warnings: string[] = [];
+  const children: FakeChild[] = [];
+  const warn = (message: string) => warnings.push(message);
+  registerExtension(pi, {
+    agentDir, warn, launchBel() {}, launchOsc() {}, launchShell() {},
+    launchCommand: createCommandLauncher({ warn, spawn: () => {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    } }),
+  });
+  const toasts: Toast[] = [];
+  const ctx = makeCtx(cwd, toasts, "print");
+  await handlers.get("session_start")!({}, ctx);
+  pi.events.emit("pi:semantic-hook:v1", { version: 1, name: "user-ready" });
+  await flush();
+  assert.equal(children.length, 2);
+  warnings.length = 0; // Ignore configuration validation warnings.
+  children[1]!.stderr.emit("data", "Error: Unknown option: --preload\nWarning: package");
+  children[1]!.emit("close", 1, null);
+  children[0]!.emit("close", 0, null);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(toasts, []);
+  assert.deepEqual(ctx.statuses, []);
+  assert.match(warnings[0]!, /hook:user-ready.*cmd #4/);
+  assert.ok(warnings[0]!.includes(path));
+  assert.doesNotMatch(warnings[0]!, /private|stdout:|PI_NOTIFY_/);
+  assert.match(warnings[0]!, /code 1\nstderr:\nError: Unknown option: --preload\nWarning: package/);
+  assert.ok(warnings[0]!.indexOf(path) < warnings[0]!.indexOf("stderr:"));
+});
+
+test("delayed global failures keep the configured position when the project is untrusted", async () => {
+  const { agentDir, cwd } = await fixture({ events: { agent_settled: { delayMs: 1, actions: ["bel", "js:private"] } } });
+  await writeFile(join(cwd, ".pi", "pi-notify.json"), JSON.stringify({ events: { agent_settled: { actions: [] } } }));
+  const { handlers, pi } = createHarness();
+  const warnings: string[] = [];
+  let fire!: () => void;
+  registerExtension(pi, {
+    agentDir, launchBel() {}, launchOsc() {}, launchCommand() {}, launchShell() {},
+    scheduler: { setTimeout(fn) { fire = fn; return {}; }, clearTimeout() {} },
+    runJs: async () => { throw new Error(`\x1b[31mfailed\x1b[0m${"文".repeat(3000)}END`); },
+    warn: (message) => warnings.push(message),
+  });
+  const toasts: Toast[] = [];
+  const ctx = { ...makeCtx(cwd, toasts, "json"), isProjectTrusted: () => false };
+  await handlers.get("agent_settled")!({}, ctx);
+  assert.equal(warnings.length, 0);
+  fire();
+  await flush();
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(toasts, []);
+  assert.deepEqual(ctx.statuses, []);
+  assert.match(warnings[0]!, /event:agent_settled.*js #2/);
+  assert.match(warnings[0]!, /failed文+\n…\[truncated\]/);
+  assert.doesNotMatch(warnings[0]!, /\x1b|\[31m|�|END|private/);
+  assert.ok(warnings[0]!.includes(join(agentDir, "pi-notify.json")));
+});
+
 test("event and hook action failures show TUI-only errors and later actions continue", async () => {
   const { agentDir, cwd } = await fixture({
     events: {
@@ -132,7 +215,7 @@ test("event and hook action failures show TUI-only errors and later actions cont
     },
     warn: (message) => warnings.push(message),
   };
-  const ctx = makeCtx(cwd, toasts);
+  const ctx = makeCtx(cwd, toasts, "tui");
 
   registerExtension(pi, runtime);
   await handlers.get("session_start")?.({ type: "session_start" }, ctx);
@@ -142,19 +225,102 @@ test("event and hook action failures show TUI-only errors and later actions cont
 
   assert.equal(result.content[0].text, "Notification hook published");
   assert.deepEqual(commands, ["after-event", "after-hook"]);
-  assert.deepEqual(toasts, [
-    { message: "pi-notify · event:agent_settled · bel action failed: bel failed", type: "error" },
-    { message: "pi-notify · event:agent_settled · osc action failed: osc failed", type: "error" },
-    { message: "pi-notify · event:agent_settled · js action failed: js failed", type: "error" },
-    { message: "pi-notify · hook:agent-notify · shell action failed: shell failed", type: "error" },
-  ]);
-  for (const failure of ["bel failed", "osc failed", "js failed", "shell failed"]) {
-    assert.equal(warnings.filter((message) => message.includes(failure)).length, 1);
-  }
+  assert.deepEqual(toasts, []);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(ctx.statuses, ["pi-notify: 1 error", "pi-notify: 2 errors", "pi-notify: 3 errors", "pi-notify: 4 errors"]);
   assert.equal(historyWrites(), 0);
 });
 
-test("default process launchers report child errors and nonzero exits once, but not after shutdown", async () => {
+test("notify-errors snapshots the latest 20 and acknowledges only the displayed failures", async () => {
+  const { agentDir, cwd } = await fixture({ events: { agent_settled: { actions: ["cmd:hidden"] } } });
+  const { handlers, pi, open, historyWrites } = createHarness();
+  const ctx = makeCtx(cwd, [], "tui");
+  const children: FakeChild[] = [];
+  const warnings: string[] = [];
+  const warn = (message: string) => warnings.push(message);
+  registerExtension(pi, {
+    agentDir, warn, launchOsc() {}, launchShell() {},
+    launchCommand: createCommandLauncher({ warn, spawn() {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    } }),
+  });
+  await handlers.get("session_start")!({}, ctx);
+  const empty = open(ctx);
+  assert.match(empty.text(), /No notification errors/);
+  await empty.close();
+  for (let n = 1; n <= 22; n++) {
+    await handlers.get("agent_settled")!({}, ctx);
+    children[n - 1]!.stderr.emit("data", `failure-${n}!`);
+    if (n <= 21) children[n - 1]!.emit("close", 1, null);
+  }
+  assert.equal(ctx.statuses.at(-1), "pi-notify: 20 errors");
+  const first = open(ctx);
+  const text = first.text();
+  assert.equal(ctx.statuses.at(-1), undefined);
+  assert.equal(text.match(/failure-/g)?.length, 20);
+  assert.match(text, /failure-21![\s\S]*failure-2!/);
+  assert.match(text, /event:agent_settled.*cmd #1.*code 1/);
+  assert.doesNotMatch(text, /failure-1!|hidden/);
+  await first.close();
+  const next = open(ctx, 10);
+  assert.match(next.text(), /failure-21!/);
+  next.key("pageDown");
+  assert.doesNotMatch(next.text(), /failure-21!/);
+  next.key("pageUp");
+  children[21]!.emit("close", 1, null);
+  assert.doesNotMatch(next.text(), /failure-22!/);
+  await next.close();
+  assert.equal(ctx.statuses.at(-1), "pi-notify: 1 error");
+  const latest = open(ctx);
+  assert.match(latest.text(), /failure-22![\s\S]*failure-21!/);
+  await latest.close();
+  assert.deepEqual(warnings, []);
+  assert.equal(historyWrites(), 0);
+});
+
+test("shutdown discards history and isolates old child callbacks and views", async () => {
+  const { agentDir, cwd } = await fixture({ events: { agent_settled: { actions: ["cmd:one", "cmd:two"] } } });
+  const { handlers, pi, open } = createHarness();
+  const old = makeCtx(cwd, [], "tui");
+  const fresh = makeCtx(cwd, [], "tui");
+  const children: FakeChild[] = [];
+  const warnings: string[] = [];
+  const warn = (message: string) => warnings.push(message);
+  registerExtension(pi, {
+    agentDir, warn, launchOsc() {}, launchShell() {},
+    launchCommand: createCommandLauncher({ warn, spawn() {
+      const child = fakeChild();
+      children.push(child);
+      return child;
+    } }),
+  });
+  await handlers.get("session_start")!({}, old);
+  await handlers.get("agent_settled")!({}, old);
+  children[0]!.emit("close", 7, null);
+  const pending = open(old);
+  assert.equal(old.statuses.at(-1), "pi-notify: 1 error");
+  await handlers.get("session_shutdown")!({}, old);
+  assert.equal(old.statuses.at(-1), undefined);
+  await handlers.get("session_start")!({}, fresh);
+  const empty = open(fresh);
+  assert.match(empty.text(), /No notification errors/);
+  await empty.close();
+  await handlers.get("agent_settled")!({}, fresh);
+  children[2]!.emit("close", 8, null);
+  children[1]!.emit("close", 9, null);
+  assert.doesNotMatch(pending.text(), /code [789]/);
+  await pending.close();
+  assert.equal(fresh.statuses.at(-1), "pi-notify: 1 error");
+  const latest = open(fresh);
+  assert.match(latest.text(), /code 8/);
+  assert.doesNotMatch(latest.text(), /code [79]/);
+  await latest.close();
+  assert.deepEqual(warnings, []);
+});
+
+test("RPC receives short action identifiers, stderr gets details, and shutdown stops both", async () => {
   const { agentDir, cwd } = await fixture({
     events: { agent_settled: { actions: ["cmd:failing-command"] } },
     hooks: {
@@ -196,7 +362,8 @@ test("default process launchers report child errors and nonzero exits once, but 
   });
   await handlers.get("session_start")?.({ type: "session_start" }, ctx);
   await handlers.get("agent_settled")?.({ type: "agent_settled" }, ctx);
-  await tools[0]!.execute("call-2", { title: "T", content: "C" }, undefined, undefined, ctx);
+  const published = await tools[0]!.execute("call-2", { title: "T", content: "C" }, undefined, undefined, ctx);
+  assert.equal(published.content[0].text, "Notification hook published");
   await flush();
 
   assert.equal(commandChildren[0]!.stdout.unrefCalls, 1);
@@ -209,20 +376,23 @@ test("default process launchers report child errors and nonzero exits once, but 
   shellChildren[0]!.emit("close", 1, null);
   shellChildren[1]!.emit("close", null, "SIGTERM");
   shellChildren[1]!.emit("error", new Error("late signal duplicate"));
-  assert.deepEqual(toasts, [
-    {
-      message:
-        "pi-notify · event:agent_settled · cmd action failed: Notification command exited with code 7\nstdout:\npartial result\nstderr:\nservice timeout",
-      type: "error",
-    },
-    { message: "pi-notify · hook:agent-notify · shell action failed: spawn EACCES", type: "error" },
-    {
-      message:
-        "pi-notify · hook:agent-notify · shell action failed: Notification shell exited with signal SIGTERM\nstdout: <empty>\nstderr: <empty>",
-      type: "error",
-    },
-  ]);
+  assert.deepEqual(ctx.statuses, []);
+  assert.equal(toasts.length, 3);
+  assert.match(toasts[0]!.message, /event:agent_settled.*cmd #1/);
+  assert.match(toasts[1]!.message, /hook:agent-notify.*shell #1/);
+  assert.match(toasts[2]!.message, /hook:agent-notify.*shell #2/);
+  for (const toast of toasts) {
+    assert.equal(toast.type, "error");
+    assert.doesNotMatch(toast.message, /partial result|service timeout|EACCES|\n|Source:/);
+  }
   assert.equal(warnings.length, 3);
+  assert.match(warnings[0]!, /event:agent_settled.*cmd #1.*code 7/);
+  assert.match(warnings[0]!, /stdout:\npartial result/);
+  assert.match(warnings[0]!, /stderr:\nservice timeout/);
+  assert.match(warnings[1]!, /hook:agent-notify.*shell #1.*spawn EACCES/);
+  assert.match(warnings[2]!, /hook:agent-notify.*shell #2.*signal SIGTERM/);
+  assert.doesNotMatch(warnings[2]!, /stdout:|stderr:/);
+  assert.ok(warnings[0]!.indexOf("stderr:") < warnings[0]!.indexOf("stdout:"));
 
   await handlers.get("agent_settled")?.({ type: "agent_settled" }, ctx);
   await flush();
@@ -261,23 +431,22 @@ test("failed process output is bounded and successful output stays silent", asyn
   await handlers.get("agent_settled")?.({ type: "agent_settled" }, ctx);
   await flush();
 
-  children[0]!.stdout.emit("data", Buffer.from(`BEGIN-${"x".repeat(5_000)}-END`));
-  children[0]!.stderr.emit("data", Buffer.from("stderr\u001b]8;;https://example.invalid\u0007 detail"));
+  children[0]!.stdout.emit("data", Buffer.from(`BEGIN-${"x".repeat(4089)}文-END`));
+  children[0]!.stderr.emit("data", Buffer.from(`stderr\u001b]8;;https://example.invalid\u0007 detail${"z".repeat(5000)}`));
   children[0]!.emit("close", 2, null);
   children[1]!.stdout.emit("data", Buffer.from("successful output"));
   children[1]!.emit("close", 0, null);
 
-  assert.equal(toasts.length, 1);
-  assert.match(toasts[0]!.message, /Notification command exited with code 2/);
-  assert.match(toasts[0]!.message, /stdout:\nBEGIN-/);
-  assert.match(toasts[0]!.message, /…\[truncated\]/);
-  assert.doesNotMatch(toasts[0]!.message, /-END/);
-  assert.match(toasts[0]!.message, /stderr:\nstderr]8;;https:\/\/example\.invalid detail/);
-  assert.doesNotMatch(toasts[0]!.message, /\u001b|\u0007/);
   assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /Notification command exited with code 2/);
+  assert.match(warnings[0]!, /stdout:\nBEGIN-/);
+  assert.equal(warnings[0]!.match(/…\[truncated\]/g)?.length, 2);
+  assert.doesNotMatch(warnings[0]!, /-END|�|example\.invalid/);
+  assert.match(warnings[0]!, /stderr:\nstderr detail/);
+  assert.doesNotMatch(warnings[0]!, /\u001b|\u0007/);
 });
 
-test("sync spawn and unref failures report exactly once to stderr and TUI", async () => {
+test("sync spawn and unref failures report exactly once to stderr and RPC", async () => {
   const { agentDir, cwd } = await fixture({
     events: { agent_settled: { actions: ["cmd:spawn-fails", "cmd:unref-fails"] } },
   });
@@ -310,29 +479,22 @@ test("sync spawn and unref failures report exactly once to stderr and TUI", asyn
   children[0]!.emit("error", new Error("late child error"));
   children[0]!.emit("exit", 8, null);
 
-  assert.deepEqual(toasts, [
-    {
-      message: "pi-notify · event:agent_settled · cmd action failed: Cannot launch notification command: spawn sync failed",
-      type: "error",
-    },
-    {
-      message: "pi-notify · event:agent_settled · cmd action failed: Cannot launch notification command: unref failed",
-      type: "error",
-    },
-  ]);
+  assert.equal(toasts.length, 2);
   assert.equal(warnings.length, 2);
+  assert.match(warnings[0]!, /cmd #1.*Cannot launch notification command: spawn sync failed/);
+  assert.match(warnings[1]!, /cmd #2.*Cannot launch notification command: unref failed/);
 });
 
-test("a throwing TUI notifier never blocks later actions and stderr remains available", async () => {
+test("a throwing footer never blocks later actions or falls back to chat or stderr", async () => {
   const { agentDir, cwd } = await fixture({
     events: { agent_settled: { actions: ["js:boom", "cmd:after"] } },
   });
   const { handlers, pi, historyWrites } = createHarness();
   const commands: string[] = [];
   const warnings: string[] = [];
-  const ctx = makeCtx(cwd, [], () => {
-    throw new Error("UI unavailable");
-  });
+  const toasts: Toast[] = [];
+  const ctx = makeCtx(cwd, toasts, "tui");
+  ctx.ui.setStatus = () => { throw new Error("UI unavailable"); };
 
   registerExtension(pi, {
     agentDir,
@@ -349,8 +511,8 @@ test("a throwing TUI notifier never blocks later actions and stderr remains avai
   await flush();
 
   assert.deepEqual(commands, ["after"]);
-  assert.ok(warnings.some((message) => message.includes("js failed")));
-  assert.ok(warnings.some((message) => message.includes("Cannot show notification action failure")));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(toasts, []);
   assert.equal(historyWrites(), 0);
 });
 
@@ -411,11 +573,6 @@ test("notification.osc reports an asynchronous fallback failure through its js a
   assert.deepEqual(commands, ["after"]);
 
   assert.doesNotThrow(() => child.emit("error", new Error("PowerShell failed")));
-  assert.deepEqual(toasts, [
-    {
-      message: "pi-notify · event:agent_settled · osc action failed: fallback write failed",
-      type: "error",
-    },
-  ]);
+  assert.match(warnings.find((message) => message.includes("fallback write failed"))!, /event:agent_settled.*js #1/);
   assert.equal(warnings.filter((message) => message.includes("fallback write failed")).length, 1);
 });
