@@ -245,7 +245,19 @@ There is no debounce, replacement, coalescing, or revalidation against new activ
 | `["shell:<interpreter>", "arg1", ...]` | Resolve one explicit interpreter and launch it directly with the remaining strings as exact arguments. At least one argument is required. |
 | `js:<code>` | Await trusted JavaScript in the plugin process with `pi`, `ctx`, causal `event`, and `notification` in scope. |
 
-Actions start in array order; every action is attempted even if an earlier one fails. `bel` and `osc` are fire-and-forget. `cmd:` and `shell:` return immediately, then report failed exit status asynchronously with up to 4 KiB each of stdout and stderr; successful output stays silent. `js:` is awaited. Consumer failures produce non-blocking warnings and never throw into Pi's bus or lifecycle. Command output may contain sensitive data, so notification commands should not print secrets.
+Actions start in array order. Each action runs even if an earlier one fails. `bel` and `osc` are fire-and-forget. `cmd:` and `shell:` return immediately and report failures asynchronously. Pi awaits `js:` within the binding. Action failures do not throw into Pi's bus or lifecycle. Successful output stays silent.
+
+### Inspect notification failures
+
+In the interactive TUI, `pi-notify: 2 errors` in the footer means two retained failures are unread. Action failures no longer write to chat or TUI stderr. Run **`/notify-errors`** even if your custom footer hides extension status. Use Up/Down or Page Up/Page Down to scroll and Esc to close.
+
+The view shows the latest 20 failures, newest first. Opening it marks the displayed snapshot as read without deleting it. Failures that arrive while you read remain unread. Reopen the view to see them. History lives only in memory and clears on reload or shutdown.
+
+Use the time, source file and binding to locate a failure. For example, `hook:user-ready · cmd #4` means the fourth entry in that file's original `hooks.user-ready.actions` array, counting from 1, even if earlier entries were invalid. It does not mean the fourth command.
+
+The outcome appears before nonempty stderr and stdout (up to 4 KiB each). pi-notify does not add the configured command or environment to identify the action. **Commands can still print secrets.** Check the output before sharing it.
+
+Print and JSON modes report failures on stderr only. RPC keeps those details on stderr and sends a short error notification without captured output. Configuration and condition warnings are separate from action failures.
 
 ## Templates and command environment
 
