@@ -111,7 +111,8 @@ async function makePackedFixture(): Promise<PackedFixture> {
   }
   await execFileAsync(
     "npm",
-    ["install", "--prefer-offline", "--ignore-scripts", "--no-audit", "--no-fund", tarball],
+    // The isolated fixture installs the plugin as a tarball, so its archive is transitive.
+    ["install", "--prefer-offline", "--ignore-scripts", "--allow-remote=all", "--no-audit", "--no-fund", tarball],
     { cwd: installRoot, timeout: 120_000, maxBuffer: 2 * 1024 * 1024 },
   );
 
